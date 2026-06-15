@@ -1,3 +1,4 @@
+mod aaron_chat_api;
 mod api_server;
 mod clip_server;
 mod commands;

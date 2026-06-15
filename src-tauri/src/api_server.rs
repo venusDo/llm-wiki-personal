@@ -266,8 +266,10 @@ fn handle_request(
             handle_rescan(app, project_id)
         }
         (&Method::Post, ["projects", project_id, "chat"]) => {
-            let _ = project_id;
-            err(501, "Chat API is not implemented in the local Rust API server yet. The existing chat/RAG pipeline currently lives in the WebView; expose it after moving the shared chat pipeline behind a backend command.")
+            match crate::aaron_chat_api::handle_aaron_chat(app, project_id, body) {
+                Ok(body) => ok(body),
+                Err((status, message)) => err(status, message),
+            }
         }
         _ => err(404, "Not found"),
     }
@@ -500,7 +502,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn load_app_state(app: &AppHandle) -> Option<Value> {
+pub(crate) fn load_app_state(app: &AppHandle) -> Option<Value> {
     let now = Instant::now();
     let lock = APP_STATE_CACHE.get_or_init(|| Mutex::new(None));
     let mut previous = None;
@@ -529,11 +531,11 @@ fn load_app_state(app: &AppHandle) -> Option<Value> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProjectEntry {
-    id: String,
-    name: String,
-    path: String,
-    current: bool,
+pub(crate) struct ProjectEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) current: bool,
 }
 
 fn handle_projects(app: &AppHandle) -> ApiResponse {
@@ -627,7 +629,7 @@ fn load_projects(app: &AppHandle) -> Vec<ProjectEntry> {
     by_path.into_values().collect()
 }
 
-fn resolve_project(app: &AppHandle, project_id: &str) -> Result<ProjectEntry, String> {
+pub(crate) fn resolve_project(app: &AppHandle, project_id: &str) -> Result<ProjectEntry, String> {
     let project_id = percent_decode(project_id);
     let wants_current = project_id.eq_ignore_ascii_case("current");
     load_projects(app)
@@ -1194,7 +1196,9 @@ fn handle_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
     }
 }
 
-fn load_embedding_config(app: &AppHandle) -> Option<commands::search::SearchEmbeddingConfig> {
+pub(crate) fn load_embedding_config(
+    app: &AppHandle,
+) -> Option<commands::search::SearchEmbeddingConfig> {
     let parsed = load_app_state(app)?;
     let value = parsed.get("embeddingConfig")?.clone();
     serde_json::from_value::<commands::search::SearchEmbeddingConfig>(value).ok()

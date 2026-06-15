@@ -521,7 +521,7 @@
         "endpointSearchNote": "JSON body：{ query, topK?, includeContent?, queryEmbedding? }。配置嵌入后使用统一的关键词 + 向量检索。",
         "endpointGraphNote": "?q=…&nodeType=…&limit=N —— 基于 wiki/*.md 的双链图谱。",
         "endpointRescanNote": "使用你的资料文件夹监控配置触发后端重新扫描。",
-        "endpointChatNote": "尚未实现（返回 501）。"
+        "endpointChatNote": "JSON body：{ message, history?, maxHistoryMessages?, includeDebug? }。后端镜像 UI 的核心 wiki chat 流程；当前不支持 web search / AnyTXT / CLI provider。"
       },
       "output": {
         "title": "输出偏好",

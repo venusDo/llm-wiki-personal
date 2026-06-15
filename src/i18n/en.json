@@ -521,7 +521,7 @@
         "endpointSearchNote": "JSON body: { query, topK?, includeContent?, queryEmbedding? }. Uses shared keyword + vector retrieval when embeddings are configured.",
         "endpointGraphNote": "?q=…&nodeType=…&limit=N — wikilinks graph derived from wiki/*.md.",
         "endpointRescanNote": "Triggers a backend rescan using your Source Watch config.",
-        "endpointChatNote": "Not implemented yet (returns 501)."
+        "endpointChatNote": "JSON body: { message, history?, maxHistoryMessages?, includeDebug? }. Mirrors the core UI wiki-chat pipeline on the backend; web search, AnyTXT, and CLI providers are not mirrored yet."
       },
       "output": {
         "title": "Output Preferences",

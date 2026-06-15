@@ -596,15 +596,15 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
   )
 
   it(
-    "reports chat as not implemented in API v1",
+    "validates chat requests through API v1",
     async (ctx) => {
       ensureServer(ctx)
       await requireUsableApi()
       const chatResp = await api<ApiEnvelope>(`/api/v1/projects/${PROJECT_ID}/chat`, {
         method: "POST",
-        body: JSON.stringify({ message: "hello" }),
+        body: JSON.stringify({ message: "" }),
       })
-      expect(chatResp.status).toBe(501)
+      expect(chatResp.status).toBe(400)
       expect(chatResp.body.ok).toBe(false)
     },
     TEST_TIMEOUT_MS,

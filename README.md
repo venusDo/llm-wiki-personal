@@ -421,8 +421,41 @@ LLM Wiki ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-prot
 - `POST /api/v1/projects/{id}/search` — **hybrid** retrieval (keyword + vector) returning `mode`, `tokenHits`, `vectorHits`, per-result `vectorScore`
 - `GET /api/v1/projects/{id}/graph` — wikilinks graph
 - `POST /api/v1/projects/{id}/sources/rescan` — trigger a backend rescan
+- `POST /api/v1/projects/{id}/chat` — backend mirror of the core UI wiki-chat pipeline, returning `answer`, `references`, and `citedReferences`
 
 Enable the API, generate a token, and choose whether local unauthenticated access is allowed in **Settings → API + MCP**.
+
+Minimal `/chat` request body:
+
+```json
+{
+  "message": "Summarize what this wiki says about vector retrieval",
+  "history": [
+    { "role": "user", "content": "Let's look at retrieval first" },
+    { "role": "assistant", "content": "Okay" }
+  ],
+  "includeDebug": true
+}
+```
+
+Current `/chat` boundaries:
+- Supports the mirrored core path: wiki search, graph expansion, prompt assembly, history trimming, and HTTP-provider LLM calls
+- Supports HTTP providers: `openai`, `anthropic`, `google`, `azure`, `ollama`, `custom`, `minimax`
+- Does not yet mirror `useWebSearch` or `useAnyTxtSearch`
+- Does not yet support CLI providers: `claude-code`, `codex-cli`
+
+Direct `curl` example:
+
+```bash
+curl -H 'Authorization: Bearer <your-token>' \
+  -H 'Content-Type: application/json' \
+  -X POST \
+  http://127.0.0.1:19828/api/v1/projects/current/chat \
+  -d '{
+    "message": "Summarize what this wiki says about vector retrieval",
+    "includeDebug": true
+  }'
+```
 
 For MCP-compatible clients, LLM Wiki also includes a local MCP server in `mcp-server/`. After building it with `npm run mcp:build`, **Settings → API + MCP** shows a copyable MCP client configuration with the correct local path for your machine. The MCP tools call the same API surface, so agent clients can list projects, read files, export unresolved Review items, run hybrid search, inspect the graph, and trigger source rescans without custom HTTP glue code.
 

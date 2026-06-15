@@ -420,8 +420,41 @@ LLM Wiki 内置一个本地 HTTP API（监听 `http://127.0.0.1:19828`，Token �
 - `POST /api/v1/projects/{id}/search` —— **Hybrid 混合检索**（关键词 + 向量），返回 `mode`、`tokenHits`、`vectorHits`，每条结果带 `vectorScore`
 - `GET /api/v1/projects/{id}/graph` —— Wikilinks 知识图谱
 - `POST /api/v1/projects/{id}/sources/rescan` —— 触发后端重新扫描
+- `POST /api/v1/projects/{id}/chat` —— 后端镜像 UI 的核心 wiki chat 流程，返回 `answer`、`references`、`citedReferences`
 
 在 **设置 → API + MCP** 中开启 API、生成 Token，并按需选择是否允许本机无鉴权访问。
+
+`/chat` 的最小请求体：
+
+```json
+{
+  "message": "介绍一下这个 wiki 里和向量检索相关的内容",
+  "history": [
+    { "role": "user", "content": "我们先看检索" },
+    { "role": "assistant", "content": "好的" }
+  ],
+  "includeDebug": true
+}
+```
+
+当前 `/chat` 的边界：
+- 已支持后端镜像的核心流程：wiki 搜索、图谱扩展、prompt 组装、history 裁剪、HTTP provider 调用
+- 已支持 HTTP provider：`openai`、`anthropic`、`google`、`azure`、`ollama`、`custom`、`minimax`
+- 暂不支持 `useWebSearch`、`useAnyTxtSearch`
+- 暂不支持 CLI provider：`claude-code`、`codex-cli`
+
+一个可直接试验的 `curl` 示例：
+
+```bash
+curl -H 'Authorization: Bearer <your-token>' \
+  -H 'Content-Type: application/json' \
+  -X POST \
+  http://127.0.0.1:19828/api/v1/projects/current/chat \
+  -d '{
+    "message": "介绍一下这个 wiki 里和向量检索相关的内容",
+    "includeDebug": true
+  }'
+```
 
 对于兼容 MCP 的客户端，LLM Wiki 还内置了 `mcp-server/`。执行 `npm run mcp:build` 构建后，**设置 → API + MCP** 会展示一份可复制的 MCP 客户端配置，并自动填入当前机器上的真实入口路径。MCP 工具复用同一套 API 能力，因此 Agent 可以直接列出项目、读取文件、执行 Hybrid 检索、查看图谱和触发资料源重新扫描，不需要再手写 HTTP 调用。
 
