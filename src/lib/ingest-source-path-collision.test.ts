@@ -410,7 +410,7 @@ describe("autoIngest source summary paths", () => {
     await expect(fs.readdir(progressDir)).resolves.toEqual([])
   })
 
-  it("adds follow-up research reviews from the dedicated review stage", async () => {
+  it("auto-creates follow-up research pages from the dedicated review stage", async () => {
     if (!tmp) throw new Error("missing temp project")
     sourceMarkers = ["project-a config"]
     generationSuffix = [
@@ -441,17 +441,18 @@ describe("autoIngest source summary paths", () => {
       "project-a",
     )
 
-    const reviews = useReviewStore.getState().items
-    expect(reviews).toHaveLength(1)
-    expect(reviews[0]).toMatchObject({
-      type: "suggestion",
-      title: "Research nitrification inhibition signals",
-    })
-    expect(reviews[0].searchQueries).toEqual([
-      "nitrification inhibition early warning wastewater",
-      "ammonia oxidation inhibition signals",
-      "wastewater nitrification process upset indicators",
-    ])
+    expect(useReviewStore.getState().items).toHaveLength(0)
+    const queryDir = path.join(tmp.path, "wiki", "queries")
+    const queryFiles = await fs.readdir(queryDir)
+    const createdFile = queryFiles.find((name) =>
+      name.startsWith("research-nitrification-inhibition-signals-") && name.endsWith(".md"),
+    )
+    expect(createdFile).toBeTruthy()
+    const createdContent = await fs.readFile(path.join(queryDir, createdFile!), "utf8")
+    expect(createdContent).toContain("# Research nitrification inhibition signals")
+    expect(createdContent).toContain(
+      "Add follow-up research on early-warning indicators for nitrification inhibition.",
+    )
   })
 
   it("parses generation and dedicated review-stage blocks separately", async () => {
@@ -478,13 +479,16 @@ describe("autoIngest source summary paths", () => {
       "project-a",
     )
 
-    const reviews = useReviewStore.getState().items
-    expect(reviews).toHaveLength(1)
-    expect(reviews[0]).toMatchObject({
-      type: "suggestion",
-      title: "Real Follow-up",
-    })
-    expect(reviews[0].description).not.toContain("Truncated Orphan")
+    expect(useReviewStore.getState().items).toHaveLength(0)
+    const queryDir = path.join(tmp.path, "wiki", "queries")
+    const queryFiles = await fs.readdir(queryDir)
+    const createdFile = queryFiles.find((name) =>
+      name.startsWith("real-follow-up-") && name.endsWith(".md"),
+    )
+    expect(createdFile).toBeTruthy()
+    const createdContent = await fs.readFile(path.join(queryDir, createdFile!), "utf8")
+    expect(createdContent).toContain("# Real Follow-up")
+    expect(createdContent).not.toContain("Truncated Orphan")
   })
 
   it("propagates cancellation that happens during the dedicated review stage", async () => {

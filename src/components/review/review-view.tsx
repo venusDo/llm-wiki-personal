@@ -19,6 +19,13 @@ import { normalizePath } from "@/lib/path-utils"
 import { hasConfiguredDeepResearchSources } from "@/lib/web-search"
 import { makeQueryFileName } from "@/lib/wiki-filename"
 import { useTranslation } from "react-i18next"
+import {
+  actionLooksLikeCreate,
+  actionLooksLikeOpen,
+  actionLooksLikeResearch,
+  createPageFromReviewItem,
+  refreshWikiTree,
+} from "@/lib/review-page-actions"
 
 const typeConfig: Record<ReviewItem["type"], { icon: typeof AlertTriangle; label: string; color: string }> = {
   contradiction: { icon: AlertTriangle, label: "Contradiction", color: "text-amber-500" },
@@ -177,47 +184,14 @@ export function ReviewView() {
         : action
       if (item) {
         try {
-          const title = item.title.replace(/^(Create|Save|Add)[:\s]*/i, "").trim() || "Untitled"
-          const { date, fileName } = makeQueryFileName(title)
-
-          // Determine page type from review type or action text
-          const pageType = detectPageType(realAction, item.type)
-          const dir = pageType === "query" ? "queries" : pageType === "entity" ? "entities" : pageType === "concept" ? "concepts" : "queries"
-          const filePath = `${pp}/wiki/${dir}/${fileName}`
-
-          const frontmatter = `---\ntype: ${pageType}\ntitle: "${title.replace(/"/g, '\\"')}"\ncreated: ${date}\ntags: []\nrelated: []\n---\n\n`
-          const body = `# ${title}\n\n${item.description}\n`
-          const pageContent = frontmatter + body
-          await writeFile(filePath, pageContent)
-
-          // Update index
-          const indexPath = `${pp}/wiki/index.md`
-          let indexContent = ""
-          try { indexContent = await readFile(indexPath) } catch { indexContent = "# Wiki Index\n" }
-          const sectionHeader = `## ${dir.charAt(0).toUpperCase() + dir.slice(1)}`
-          const linkTarget = fileName.replace(/\.md$/, "")
-          const entry = `- [[${dir}/${linkTarget}|${title}]]`
-          if (indexContent.includes(sectionHeader)) {
-            indexContent = indexContent.replace(new RegExp(`(${sectionHeader}\n)`), (match) => `${match}${entry}\n`)
-          } else {
-            indexContent = indexContent.trimEnd() + `\n\n${sectionHeader}\n${entry}\n`
-          }
-          await writeFile(indexPath, indexContent)
-
-          // Log
-          const logPath = `${pp}/wiki/log.md`
-          let logContent = ""
-          try { logContent = await readFile(logPath) } catch { logContent = "# Wiki Log\n" }
-          await writeFile(logPath, logContent.trimEnd() + `\n- ${date}: Created ${pageType} page \`${fileName}\` from review\n`)
-
-          // Refresh
-          const tree = await listDirectory(pp)
+          const created = await createPageFromReviewItem(pp, item, realAction)
+          const tree = await refreshWikiTree(pp)
           setFileTree(tree)
-          useWikiStore.getState().setSelectedFile(filePath)
-          useWikiStore.getState().setFileContent(pageContent)
+          useWikiStore.getState().setSelectedFile(created.filePath)
+          useWikiStore.getState().setFileContent(created.pageContent)
           useWikiStore.getState().bumpDataVersion()
 
-          resolveItem(id, `Created: wiki/${dir}/${fileName}`)
+          resolveItem(id, `Created: wiki/${created.dir}/${created.fileName}`)
         } catch (err) {
           console.error("Failed to create page from review:", err)
           resolveItem(id, "Create failed")
@@ -360,68 +334,4 @@ function ReviewCard({
       )}
     </div>
   )
-}
-
-/** Detect if an action implies deep research (web search + LLM synthesis) */
-function actionLooksLikeResearch(action: string): boolean {
-  // Skip internal action identifiers
-  if (action.startsWith("__")) return false
-  const lower = action.toLowerCase()
-  return (
-    lower.includes("research") ||
-    lower.includes("investigate") ||
-    lower.includes("explore") ||
-    lower.includes("look into") ||
-    lower.includes("研究") ||
-    lower.includes("调研") ||
-    lower.includes("探索")
-  )
-}
-
-function actionLooksLikeOpen(action: string): boolean {
-  const lower = action.trim().toLowerCase()
-  return (
-    lower === "open" ||
-    lower === "view" ||
-    lower === "open page" ||
-    lower === "view page" ||
-    lower === "打开" ||
-    lower === "查看" ||
-    lower === "打开页面" ||
-    lower === "查看页面"
-  )
-}
-
-/** Detect if an action is a dismissal (no-op) or should create a page */
-function actionIsDismissal(action: string): boolean {
-  const lower = action.toLowerCase()
-  return (
-    lower === "skip" ||
-    lower === "dismiss" ||
-    lower === "ignore" ||
-    lower === "跳过" ||
-    lower === "忽略" ||
-    lower === "approve" ||
-    lower === "keep existing" ||
-    lower === "no"
-  )
-}
-
-function actionLooksLikeCreate(action: string): boolean {
-  // Anything that isn't a dismissal should create a page
-  return !actionIsDismissal(action)
-}
-
-/** Infer wiki page type from action text and review item type */
-function detectPageType(action: string, reviewType: string): string {
-  const lower = action.toLowerCase()
-  if (lower.includes("entity") || lower.includes("实体")) return "entity"
-  if (lower.includes("concept") || lower.includes("概念")) return "concept"
-  if (lower.includes("comparison") || lower.includes("compare") || lower.includes("比较")) return "comparison"
-  if (lower.includes("synthesis") || lower.includes("综合")) return "synthesis"
-  if (reviewType === "missing-page") return "concept"
-  if (reviewType === "contradiction") return "query"
-  if (reviewType === "suggestion") return "query"
-  // Default: research/investigate/create → query
-  return "query"
 }

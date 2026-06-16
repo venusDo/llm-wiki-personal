@@ -253,6 +253,22 @@ fn handle_request(
 
     match (method, parts.as_slice()) {
         (&Method::Get, ["projects"]) => handle_projects(app),
+        (&Method::Get, ["settings"]) => match crate::settings_api::handle_get_settings(app) {
+            Ok(body) => ok(body),
+            Err((status, message)) => err(status, message),
+        },
+        (&Method::Post, ["projects", "current", "select"]) => {
+            match crate::settings_api::handle_select_current_project(app, body) {
+                Ok(body) => ok(body),
+                Err((status, message)) => err(status, message),
+            }
+        }
+        (&Method::Post, ["projects"]) => {
+            match crate::settings_api::handle_create_or_register_project(app, body) {
+                Ok(body) => ok(body),
+                Err((status, message)) => err(status, message),
+            }
+        }
         (&Method::Get, ["projects", project_id, "files"]) => handle_files(app, project_id, query),
         (&Method::Get, ["projects", project_id, "files", "content"]) => {
             handle_file_content(app, project_id, query)
@@ -261,6 +277,10 @@ fn handle_request(
             handle_reviews(app, project_id, query)
         }
         (&Method::Post, ["projects", project_id, "search"]) => handle_search(app, project_id, body),
+        (&Method::Post, ["settings"]) => match crate::settings_api::handle_post_settings(app, body) {
+            Ok(body) => ok(body),
+            Err((status, message)) => err(status, message),
+        },
         (&Method::Get, ["projects", project_id, "graph"]) => handle_graph(app, project_id, query),
         (&Method::Post, ["projects", project_id, "sources", "rescan"]) => {
             handle_rescan(app, project_id)
@@ -530,6 +550,31 @@ pub(crate) fn load_app_state(app: &AppHandle) -> Option<Value> {
     value
 }
 
+pub(crate) fn save_app_state(app: &AppHandle, value: &Value) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create app_data_dir {}: {e}", dir.display()))?;
+    let path = dir.join("app-state.json");
+    let temp_path = dir.join("app-state.json.tmp");
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("Failed to encode app-state.json: {e}"))?;
+    bytes.push(b'\n');
+    fs::write(&temp_path, bytes)
+        .map_err(|e| format!("Failed to write temp app-state.json {}: {e}", temp_path.display()))?;
+    fs::rename(&temp_path, &path).map_err(|e| {
+        format!(
+            "Failed to replace app-state.json {} with {}: {e}",
+            path.display(),
+            temp_path.display()
+        )
+    })?;
+    invalidate_config_cache();
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ProjectEntry {
     pub(crate) id: String,
@@ -548,7 +593,7 @@ fn handle_projects(app: &AppHandle) -> ApiResponse {
     }))
 }
 
-fn load_projects(app: &AppHandle) -> Vec<ProjectEntry> {
+pub(crate) fn load_projects(app: &AppHandle) -> Vec<ProjectEntry> {
     let current = normalize_path(&clip_server::current_project_path());
     let mut by_path: BTreeMap<String, ProjectEntry> = BTreeMap::new();
 

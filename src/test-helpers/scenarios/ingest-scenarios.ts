@@ -122,7 +122,7 @@ export const ingestScenarios: IngestScenario[] = [
     name: "generates-review-items",
     description:
       "Stage 2 emits one FILE and two REVIEW blocks (missing-page + " +
-      "suggestion). Both reviews must appear in the store after ingest.",
+      "suggestion). Create-page reviews are auto-materialized; only the non-create review stays pending.",
     initialWiki: {
       "purpose.md": BASIC_PURPOSE,
       "schema.md": BASIC_SCHEMA,
@@ -159,7 +159,6 @@ export const ingestScenarios: IngestScenario[] = [
     expected: {
       writtenPaths: ["wiki/sources/flash-attention.md"],
       reviewsCreated: [
-        { type: "missing-page", titleContains: "FlashAttention" },
         { type: "suggestion", titleContains: "IO-aware" },
       ],
     },

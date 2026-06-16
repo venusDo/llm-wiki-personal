@@ -259,10 +259,14 @@ async function readAppState(): Promise<Record<string, unknown>> {
 async function writeApiConfig(config: {
   enabled: boolean
   allowUnauthenticated: boolean
+  mcpEnabled?: boolean
   token: string
 }): Promise<void> {
   const state = await readAppState()
-  state.apiConfig = config
+  state.apiConfig = {
+    mcpEnabled: false,
+    ...config,
+  }
   await fs.writeFile(appStatePath!, `${JSON.stringify(state, null, 2)}\n`, "utf8")
   appStateMutated = true
 }
@@ -345,7 +349,7 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
     "enforces the token auth matrix when auth is required",
     async (ctx) => {
       ensureMutableAppState(ctx)
-      await writeApiConfig({ enabled: true, allowUnauthenticated: false, token: TEST_TOKEN })
+      await writeApiConfig({ enabled: true, allowUnauthenticated: false, mcpEnabled: false, token: TEST_TOKEN })
       const h = await waitForHealth(
         (value) => value.enabled === true && value.allowUnauthenticated === false && value.authRequired === true,
         "auth required",
@@ -396,7 +400,7 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
     "honors the enabled=false kill switch",
     async (ctx) => {
       ensureMutableAppState(ctx)
-      await writeApiConfig({ enabled: false, allowUnauthenticated: false, token: TEST_TOKEN })
+      await writeApiConfig({ enabled: false, allowUnauthenticated: false, mcpEnabled: false, token: TEST_TOKEN })
       await waitForHealth((value) => value.enabled === false, "API disabled")
       const resp = await api<ApiEnvelope>(
         "/api/v1/projects",
@@ -413,7 +417,7 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
     "allows no-token access when unauthenticated mode is enabled",
     async (ctx) => {
       ensureMutableAppState(ctx)
-      await writeApiConfig({ enabled: true, allowUnauthenticated: true, token: "" })
+      await writeApiConfig({ enabled: true, allowUnauthenticated: true, mcpEnabled: false, token: "" })
       await waitForHealth(
         (value) => value.enabled === true && value.allowUnauthenticated === true && value.authRequired === false,
         "unauthenticated mode",
@@ -423,6 +427,125 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
       expect(resp.body.ok).toBe(true)
       expect(Array.isArray(resp.body.projects)).toBe(true)
       expect(resp.body.currentProject == null || resp.body.currentProject.current).toBe(true)
+    },
+    TEST_TIMEOUT_MS,
+  )
+
+  it(
+    "reads and updates settings through API v1",
+    async (ctx) => {
+      ensureMutableAppState(ctx)
+      await requireUsableApi()
+
+      const initial = await api<
+        ApiEnvelope & {
+          settings?: {
+            llmConfig?: Record<string, unknown>
+            apiConfig?: Record<string, unknown>
+          }
+        }
+      >("/api/v1/settings")
+      expect(initial.status).toBe(200)
+      expect(initial.body.ok).toBe(true)
+      expect(initial.body.settings?.llmConfig).toBeTruthy()
+      expect(initial.body.settings?.apiConfig).toBeTruthy()
+
+      const originalApiConfig = (initial.body.settings?.apiConfig ?? {}) as Record<string, unknown>
+      const originalLlmConfig = (initial.body.settings?.llmConfig ?? {}) as Record<string, unknown>
+      const nextAllow = true
+      const nextMcp = !(originalApiConfig.mcpEnabled === true)
+      const currentMaxCtx =
+        typeof originalLlmConfig.maxContextSize === "number"
+          ? originalLlmConfig.maxContextSize
+          : 32768
+      const nextMaxCtx = currentMaxCtx === 32768 ? 32769 : 32768
+
+      const updated = await api<
+        ApiEnvelope & {
+          settings?: {
+            llmConfig?: Record<string, unknown>
+            apiConfig?: Record<string, unknown>
+          }
+        }
+      >("/api/v1/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          llmConfig: { maxContextSize: nextMaxCtx },
+          apiConfig: {
+            enabled: true,
+            allowUnauthenticated: nextAllow,
+            mcpEnabled: nextMcp,
+          },
+        }),
+      })
+      expect(updated.status).toBe(200)
+      expect(updated.body.ok).toBe(true)
+      expect(updated.body.settings?.llmConfig?.maxContextSize).toBe(nextMaxCtx)
+      expect(updated.body.settings?.apiConfig?.allowUnauthenticated).toBe(nextAllow)
+      expect(updated.body.settings?.apiConfig?.mcpEnabled).toBe(nextMcp)
+
+      const reread = await api<
+        ApiEnvelope & {
+          settings?: {
+            llmConfig?: Record<string, unknown>
+            apiConfig?: Record<string, unknown>
+          }
+        }
+      >("/api/v1/settings")
+      expect(reread.status).toBe(200)
+      expect(reread.body.settings?.llmConfig?.maxContextSize).toBe(nextMaxCtx)
+      expect(reread.body.settings?.apiConfig?.allowUnauthenticated).toBe(nextAllow)
+      expect(reread.body.settings?.apiConfig?.mcpEnabled).toBe(nextMcp)
+    },
+    TEST_TIMEOUT_MS,
+  )
+
+  it(
+    "selects the current project through API v1",
+    async (ctx) => {
+      ensureMutableAppState(ctx)
+      await requireUsableApi()
+
+      const projectsResp = await api<
+        ApiEnvelope & { projects: ApiProject[]; currentProject?: ApiProject | null }
+      >("/api/v1/projects")
+      expect(projectsResp.status).toBe(200)
+      expect(projectsResp.body.projects.length).toBeGreaterThan(0)
+
+      const target =
+        projectsResp.body.projects.find((project) => project.id === PROJECT_ID) ??
+        projectsResp.body.projects[0]
+      expect(target).toBeTruthy()
+
+      const selected = await api<
+        ApiEnvelope & { currentProject?: ApiProject | null }
+      >("/api/v1/projects/current/select", {
+        method: "POST",
+        body: JSON.stringify({ projectId: target!.id }),
+      })
+      expect(selected.status).toBe(200)
+      expect(selected.body.ok).toBe(true)
+      expect(selected.body.currentProject).toMatchObject({
+        id: target!.id,
+        path: target!.path,
+        current: true,
+      })
+
+      const reread = await api<
+        ApiEnvelope & { projects: ApiProject[]; currentProject?: ApiProject | null }
+      >("/api/v1/projects")
+      expect(reread.status).toBe(200)
+      expect(reread.body.currentProject).toMatchObject({
+        id: target!.id,
+        path: target!.path,
+        current: true,
+      })
+      const currentFromList = reread.body.projects.find((project) => project.current)
+      expect(currentFromList).toMatchObject({
+        id: target!.id,
+        path: target!.path,
+        current: true,
+      })
     },
     TEST_TIMEOUT_MS,
   )

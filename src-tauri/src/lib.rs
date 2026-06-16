@@ -4,6 +4,7 @@ mod clip_server;
 mod commands;
 mod panic_guard;
 mod proxy;
+mod settings_api;
 mod tray;
 mod types;
 

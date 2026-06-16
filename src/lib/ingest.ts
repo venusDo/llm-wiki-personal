@@ -37,6 +37,11 @@ import { captionMarkdownImages, loadCaptionCache } from "@/lib/image-caption-pip
 import type { MultimodalConfig } from "@/stores/wiki-store"
 import { GENERATION_WIKI_TYPES } from "@/lib/wiki-page-types"
 import { computeContextBudget } from "@/lib/context-budget"
+import {
+  actionLooksLikeCreate,
+  createPageFromReviewItem,
+  refreshWikiTree,
+} from "@/lib/review-page-actions"
 
 const LONG_SOURCE_MIN_BUDGET = 8_000
 const LONG_SOURCE_MAX_SINGLE_PASS_BUDGET = 300_000
@@ -1099,8 +1104,38 @@ async function autoIngestImpl(
     ...parseReviewBlocks(generation, sp),
     ...parseReviewBlocks(reviewSuggestionOutput, sp),
   ]
-  if (reviewItems.length > 0) {
-    useReviewStore.getState().addItems(reviewItems)
+  const autoCreatedReviewItems: typeof reviewItems = []
+  const pendingReviewItems: typeof reviewItems = []
+  for (const item of reviewItems) {
+    const createOption = item.options.find((option) => actionLooksLikeCreate(option.action))
+    const shouldAutoCreate =
+      !!createOption && (item.type === "missing-page" || item.type === "suggestion")
+    if (!shouldAutoCreate) {
+      pendingReviewItems.push(item)
+      continue
+    }
+    try {
+      const created = await createPageFromReviewItem(pp, item, createOption.action)
+      writtenPaths.push(normalizePath(created.filePath).replace(`${pp}/`, ""))
+      autoCreatedReviewItems.push(item)
+    } catch (err) {
+      console.warn(
+        `[ingest] Failed to auto-create review page for "${item.title}": ${err instanceof Error ? err.message : String(err)}`,
+      )
+      pendingReviewItems.push(item)
+    }
+  }
+  if (pendingReviewItems.length > 0) {
+    useReviewStore.getState().addItems(pendingReviewItems)
+  }
+  if (autoCreatedReviewItems.length > 0) {
+    try {
+      const tree = await refreshWikiTree(pp)
+      useWikiStore.getState().setFileTree(tree)
+      useWikiStore.getState().bumpDataVersion()
+    } catch {
+      // ignore
+    }
   }
 
   // ── Step 5: Save to cache ───────────────────────────────────
@@ -1146,7 +1181,7 @@ async function autoIngestImpl(
   }
 
   const detail = writtenPaths.length > 0
-    ? `${writtenPaths.length} files written${reviewItems.length > 0 ? `, ${reviewItems.length} review item(s)` : ""}`
+    ? `${writtenPaths.length} files written${pendingReviewItems.length > 0 ? `, ${pendingReviewItems.length} review item(s)` : ""}${autoCreatedReviewItems.length > 0 ? `, ${autoCreatedReviewItems.length} page(s) auto-created` : ""}`
     : "No files generated"
 
   activity.updateItem(activityId, {
