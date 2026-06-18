@@ -21,6 +21,11 @@ const MAX_GRAPH_RESULTS_PER_HIT: usize = 3;
 const MIN_GRAPH_RELEVANCE: f64 = 2.0;
 const DEFAULT_HISTORY_MESSAGES: usize = 10;
 const HTTP_TIMEOUT_SECS: u64 = 30 * 60;
+const CHAT_SEARCH_RESULTS: usize = 24;
+const LONG_PAGE_SNIPPET_CHARS: usize = 2_400;
+const LONG_PAGE_MAX_SNIPPETS: usize = 4;
+const AARON_CHAT_MODE_WIKI: &str = "wiki";
+const AARON_CHAT_MODE_REFERENCE: &str = "reference";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +37,7 @@ pub struct AaronChatRequest {
     pub use_any_txt_search: Option<bool>,
     pub max_history_messages: Option<usize>,
     pub include_debug: Option<bool>,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,9 +83,13 @@ struct AaronLlmConfig {
 
 #[derive(Debug, Clone)]
 struct AaronPromptBundle {
+    mode: String,
     system_prompt: String,
+    retrieval_queries: Vec<String>,
     relevant_pages: Vec<AaronChatPage>,
     references: Vec<AaronChatReference>,
+    reference_context: String,
+    page_list: String,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +148,8 @@ pub fn handle_aaron_chat(
         ));
     }
 
-    let prompt = build_aaron_prompt(app, &project.path, &req, &llm_config)?;
+    let mode = parse_aaron_chat_mode(req.mode.as_deref())?;
+    let prompt = build_aaron_prompt(app, &project.path, &req, &llm_config, &mode)?;
     let out_lang = detect_output_language(app, &req.message);
     let include_debug = req.include_debug.unwrap_or(false);
     let history_limit = req
@@ -164,9 +175,7 @@ pub fn handle_aaron_chat(
         role: "system".to_string(),
         content: prompt.system_prompt.clone(),
     }];
-    let final_user_index = conversation
-        .iter()
-        .rposition(|item| item.role == "user");
+    let final_user_index = conversation.iter().rposition(|item| item.role == "user");
     for (index, mut item) in conversation.into_iter().enumerate() {
         if Some(index) == final_user_index {
             item.content = format!(
@@ -191,15 +200,17 @@ pub fn handle_aaron_chat(
     let mut response = json!({
         "ok": true,
         "projectId": project.id,
+        "mode": prompt.mode.clone(),
         "provider": llm_config.provider,
         "model": llm_config.model,
         "answer": answer,
-        "references": prompt.references,
+        "references": prompt.references.clone(),
         "citedReferences": cited_references,
     });
 
     if include_debug {
         response["aaronDebug"] = json!({
+            "retrievalQueries": prompt.retrieval_queries,
             "relevantPages": prompt.relevant_pages.iter().map(|page| {
                 json!({
                     "title": page.title,
@@ -207,6 +218,8 @@ pub fn handle_aaron_chat(
                     "contentChars": page.content.len(),
                 })
             }).collect::<Vec<_>>(),
+            "pageList": prompt.page_list,
+            "referenceContextChars": prompt.reference_context.len(),
             "systemPromptChars": prompt.system_prompt.len(),
         });
     }
@@ -258,10 +271,12 @@ fn build_aaron_prompt(
     project_path: &str,
     req: &AaronChatRequest,
     llm_config: &AaronLlmConfig,
+    mode: &str,
 ) -> Result<AaronPromptBundle, (u16, String)> {
     if is_greeting_only(&req.message) {
         let out_lang = detect_output_language(app, &req.message);
         return Ok(AaronPromptBundle {
+            mode: mode.to_string(),
             system_prompt: [
                 format!(
                     "You are a wiki assistant for the project \"{}\".",
@@ -273,8 +288,11 @@ fn build_aaron_prompt(
                 format!("Respond in {out_lang}."),
             ]
             .join("\n"),
+            retrieval_queries: vec![req.message.clone()],
             relevant_pages: Vec::new(),
             references: Vec::new(),
+            reference_context: String::new(),
+            page_list: String::new(),
         });
     }
 
@@ -287,22 +305,15 @@ fn build_aaron_prompt(
     let raw_index = fs::read_to_string(wiki_root.join("index.md")).unwrap_or_default();
     let purpose =
         fs::read_to_string(Path::new(project_path).join("purpose.md")).unwrap_or_default();
-    let query_embedding =
-        tauri::async_runtime::block_on(commands::search::resolve_query_embedding(
-            &req.message,
-            None,
-            api_server::load_embedding_config(app),
-        ))
-        .map_err(|e| (400, e))?;
-    let search = tauri::async_runtime::block_on(commands::search::search_project_inner(
-        project_path.to_string(),
-        req.message.clone(),
-        10,
-        false,
-        query_embedding,
-    ))
-    .map_err(|e| (500, e))?;
-    let top_search_results = search.results.into_iter().take(10).collect::<Vec<_>>();
+    let retrieval_queries = build_chat_retrieval_queries(&req.message);
+    let query_terms = retrieval_queries
+        .iter()
+        .flat_map(|query| retrieval_query_terms(query))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let top_search_results =
+        run_chat_searches(app, project_path, &retrieval_queries).map_err(|e| (500, e))?;
     let trimmed_index = trim_index_for_query(&raw_index, &req.message, budget.index_budget);
     let graph = build_aaron_graph(project_path).map_err(|e| (500, e))?;
 
@@ -341,6 +352,7 @@ fn build_aaron_prompt(
             &mut used_chars,
             project_path,
             &budget,
+            &query_terms,
             &result.title,
             &result.path,
         );
@@ -354,6 +366,7 @@ fn build_aaron_prompt(
             &mut used_chars,
             project_path,
             &budget,
+            &query_terms,
             &result.title,
             &result.path,
         );
@@ -364,6 +377,7 @@ fn build_aaron_prompt(
             &mut used_chars,
             project_path,
             &budget,
+            &query_terms,
             &node.title,
             &node.path,
         );
@@ -374,6 +388,7 @@ fn build_aaron_prompt(
             &mut used_chars,
             project_path,
             &budget,
+            &query_terms,
             "Overview",
             "wiki/overview.md",
         );
@@ -405,19 +420,7 @@ fn build_aaron_prompt(
         .join("\n");
     let out_lang = detect_output_language(app, &req.message);
 
-    let system_prompt = [
-        "You are a knowledgeable wiki assistant. Answer questions based on the wiki content provided below.".to_string(),
-        String::new(),
-        "## Rules".to_string(),
-        "- Answer based ONLY on the numbered wiki pages provided below.".to_string(),
-        "- If the provided pages don't contain enough information, say so honestly.".to_string(),
-        "- Use [[wikilink]] syntax to reference wiki pages.".to_string(),
-        "- When citing information, use the page number in brackets, e.g. [1], [2].".to_string(),
-        "- At the VERY END of your response, add a hidden comment listing which page numbers you used:".to_string(),
-        "  <!-- cited: 1, 3, 5 -->".to_string(),
-        String::new(),
-        "Use markdown formatting for clarity.".to_string(),
-        String::new(),
+    let reference_context = [
         if purpose.is_empty() {
             String::new()
         } else {
@@ -434,6 +437,85 @@ fn build_aaron_prompt(
             format!("## Page List\n{page_list}")
         },
         format!("## Wiki Pages\n\n{pages_context}"),
+    ]
+    .into_iter()
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+
+    let system_prompt = build_chat_system_prompt(mode, &reference_context, &out_lang);
+
+    let references = relevant_pages
+        .iter()
+        .map(|page| AaronChatReference {
+            title: page.title.clone(),
+            path: page.path.clone(),
+            kind: "wiki".to_string(),
+        })
+        .collect::<Vec<_>>();
+
+    Ok(AaronPromptBundle {
+        mode: mode.to_string(),
+        system_prompt,
+        retrieval_queries,
+        relevant_pages,
+        references,
+        reference_context,
+        page_list,
+    })
+}
+
+fn parse_aaron_chat_mode(raw: Option<&str>) -> Result<String, (u16, String)> {
+    let normalized = raw.unwrap_or(AARON_CHAT_MODE_WIKI).trim().to_lowercase();
+    match normalized.as_str() {
+        "" | AARON_CHAT_MODE_WIKI => Ok(AARON_CHAT_MODE_WIKI.to_string()),
+        AARON_CHAT_MODE_REFERENCE => Ok(AARON_CHAT_MODE_REFERENCE.to_string()),
+        other => Err((
+            400,
+            format!(
+                "Unsupported mode '{other}'. Supported modes: '{AARON_CHAT_MODE_WIKI}', '{AARON_CHAT_MODE_REFERENCE}'."
+            ),
+        )),
+    }
+}
+
+fn build_chat_system_prompt(mode: &str, reference_context: &str, out_lang: &str) -> String {
+    let mode_rules = match mode {
+        AARON_CHAT_MODE_REFERENCE => vec![
+            "You are a knowledgeable assistant. The user's actual question or case details are the primary source of truth for this turn.".to_string(),
+            String::new(),
+            "## Rules".to_string(),
+            "- Treat the wiki material below as reference material, not as the main speaker.".to_string(),
+            "- Use the reference pages when they help with terminology, differential diagnosis, prior knowledge, constraints, or supporting evidence.".to_string(),
+            "- Do NOT force the answer to mirror the wiki if the user's current case details point somewhere else.".to_string(),
+            "- If the wiki supports a statement, cite the relevant page number in brackets, e.g. [1], [2].".to_string(),
+            "- If the wiki is incomplete or only partially relevant, continue with best-effort reasoning and clearly distinguish inference from cited wiki evidence.".to_string(),
+            "- Use [[wikilink]] syntax to reference wiki pages.".to_string(),
+            "- At the VERY END of your response, add a hidden comment listing which page numbers you used:".to_string(),
+            "  <!-- cited: 1, 3, 5 -->".to_string(),
+            String::new(),
+            "Use markdown formatting for clarity.".to_string(),
+        ],
+        _ => vec![
+            "You are a knowledgeable wiki assistant. Answer questions based on the wiki content provided below.".to_string(),
+            String::new(),
+            "## Rules".to_string(),
+            "- Prefer the numbered wiki pages as grounded evidence and cite them when you use them.".to_string(),
+            "- Also use the user's own question/case details as primary facts; do not ignore important details just because they are not repeated in the wiki pages.".to_string(),
+            "- If the wiki pages are incomplete, answer with your best domain reasoning and clearly say which parts are inferred rather than directly supported by wiki citations.".to_string(),
+            "- Use [[wikilink]] syntax to reference wiki pages.".to_string(),
+            "- When citing information, use the page number in brackets, e.g. [1], [2].".to_string(),
+            "- At the VERY END of your response, add a hidden comment listing which page numbers you used:".to_string(),
+            "  <!-- cited: 1, 3, 5 -->".to_string(),
+            String::new(),
+            "Use markdown formatting for clarity.".to_string(),
+        ],
+    };
+
+    [
+        mode_rules.join("\n"),
+        String::new(),
+        reference_context.to_string(),
         String::new(),
         "---".to_string(),
         String::new(),
@@ -448,22 +530,7 @@ fn build_aaron_prompt(
     .into_iter()
     .filter(|line| !line.is_empty())
     .collect::<Vec<_>>()
-    .join("\n");
-
-    let references = relevant_pages
-        .iter()
-        .map(|page| AaronChatReference {
-            title: page.title.clone(),
-            path: page.path.clone(),
-            kind: "wiki".to_string(),
-        })
-        .collect::<Vec<_>>();
-
-    Ok(AaronPromptBundle {
-        system_prompt,
-        relevant_pages,
-        references,
-    })
+    .join("\n")
 }
 
 fn compute_budget(max_context_chars: usize) -> AaronContextBudget {
@@ -484,11 +551,316 @@ fn compute_budget(max_context_chars: usize) -> AaronContextBudget {
     }
 }
 
+fn build_chat_retrieval_queries(message: &str) -> Vec<String> {
+    let normalized = normalize_query_text(message);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut queries = vec![truncate_chars(&normalized, 4_000)];
+    let distilled = build_distilled_retrieval_query(&normalized);
+    if !distilled.is_empty() && distilled != queries[0] {
+        queries.push(distilled);
+    }
+    queries
+}
+
+fn build_distilled_retrieval_query(message: &str) -> String {
+    let mut terms = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for segment in extract_salient_segments(message) {
+        add_retrieval_term(&segment, &mut terms, &mut seen);
+    }
+    for token in commands::search::tokenize_query(message) {
+        if token.chars().count() >= 2 {
+            add_retrieval_term(&token, &mut terms, &mut seen);
+        }
+    }
+    for token in extract_uppercase_or_mixed_tokens(message) {
+        add_retrieval_term(&token, &mut terms, &mut seen);
+    }
+
+    if terms.is_empty() {
+        return truncate_chars(message, 1_000);
+    }
+    terms.truncate(48);
+    terms.join(" ")
+}
+
+fn normalize_query_text(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn add_retrieval_term(term: &str, terms: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    let term = term.trim();
+    if term.is_empty() {
+        return;
+    }
+    let key = term.to_lowercase();
+    if seen.insert(key) {
+        terms.push(term.to_string());
+    }
+}
+
+fn extract_salient_segments(message: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in message.chars().chain(std::iter::once(' ')) {
+        if is_salient_query_char(ch) {
+            current.push(ch);
+            continue;
+        }
+        collect_query_segments_from_run(&current, &mut out);
+        current.clear();
+    }
+    out.into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn is_salient_query_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+        || ('\u{3400}'..='\u{4dbf}').contains(&ch)
+}
+
+fn collect_query_segments_from_run(run: &str, out: &mut Vec<String>) {
+    let normalized = run
+        .trim_matches(|ch: char| !is_salient_query_char(ch))
+        .trim();
+    if normalized.is_empty() {
+        return;
+    }
+    let char_len = normalized.chars().count();
+    if !(2..=40).contains(&char_len) {
+        return;
+    }
+    if normalized.chars().all(|ch| ch.is_ascii_digit()) {
+        return;
+    }
+    out.push(normalized.to_string());
+}
+
+fn extract_uppercase_or_mixed_tokens(message: &str) -> Vec<String> {
+    message
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 2)
+        .filter(|token| token.chars().any(|ch| ch.is_ascii_alphabetic()))
+        .filter(|token| {
+            token.chars().any(|ch| ch.is_ascii_uppercase())
+                || token.chars().any(|ch| ch.is_ascii_digit())
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn run_chat_searches(
+    app: &AppHandle,
+    project_path: &str,
+    queries: &[String],
+) -> Result<Vec<commands::search::ProjectSearchResult>, String> {
+    let embedding_config = api_server::load_embedding_config(app);
+    let mut grouped = Vec::new();
+    for query in queries {
+        if query.trim().is_empty() {
+            continue;
+        }
+        let query_embedding = tauri::async_runtime::block_on(
+            commands::search::resolve_query_embedding(query, None, embedding_config.clone()),
+        )?;
+        let search = tauri::async_runtime::block_on(commands::search::search_project_inner(
+            project_path.to_string(),
+            query.clone(),
+            CHAT_SEARCH_RESULTS,
+            false,
+            query_embedding,
+        ))?;
+        grouped.push(search.results);
+    }
+    Ok(prioritize_chat_search_results(merge_chat_search_results(
+        grouped,
+        CHAT_SEARCH_RESULTS,
+    )))
+}
+
+fn merge_chat_search_results(
+    result_sets: Vec<Vec<commands::search::ProjectSearchResult>>,
+    limit: usize,
+) -> Vec<commands::search::ProjectSearchResult> {
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for results in result_sets {
+        for result in results {
+            let key = result.path.replace('\\', "/");
+            if seen.insert(key) {
+                merged.push(result);
+            }
+        }
+    }
+    merged.truncate(limit);
+    merged
+}
+
+fn retrieval_query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|term| term.chars().count() > 1)
+        .map(ToOwned::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn prioritize_chat_search_results(
+    results: Vec<commands::search::ProjectSearchResult>,
+) -> Vec<commands::search::ProjectSearchResult> {
+    let has_non_meta = results
+        .iter()
+        .any(|result| chat_result_bucket(&result.path) < 4);
+    let mut out = Vec::new();
+    for bucket in 0..=4 {
+        if bucket == 4 && has_non_meta {
+            continue;
+        }
+        for result in results
+            .iter()
+            .filter(|result| chat_result_bucket(&result.path) == bucket)
+        {
+            out.push(result.clone());
+        }
+    }
+    out.truncate(CHAT_SEARCH_RESULTS);
+    out
+}
+
+fn chat_result_bucket(path: &str) -> u8 {
+    let path = path.replace('\\', "/");
+    if matches!(
+        path.as_str(),
+        "wiki/index.md" | "wiki/log.md" | "wiki/overview.md"
+    ) {
+        return 4;
+    }
+    if path.starts_with("wiki/entities/") || path.starts_with("wiki/concepts/") {
+        return 0;
+    }
+    if path.starts_with("wiki/synthesis/")
+        || path.starts_with("wiki/comparisons/")
+        || path.starts_with("wiki/findings/")
+        || path.starts_with("wiki/methodology/")
+    {
+        return 1;
+    }
+    if path.starts_with("wiki/sources/") {
+        return 2;
+    }
+    if path.starts_with("wiki/queries/") {
+        return 3;
+    }
+    1
+}
+
+fn build_page_context(raw: &str, query_terms: &[String], max_chars: usize) -> String {
+    if count_chars(raw) <= max_chars {
+        return raw.to_string();
+    }
+    let snippets = extract_relevant_snippets(raw, query_terms, max_chars);
+    if snippets.is_empty() {
+        return format!("{}\n\n[...truncated...]", truncate_chars(raw, max_chars));
+    }
+    let mut out = format!(
+        "[Relevant excerpts from a long page; extracted around retrieval terms]\n\n{}",
+        snippets.join("\n\n[...]\n\n")
+    );
+    if count_chars(&out) > max_chars {
+        out = format!("{}\n\n[...truncated...]", truncate_chars(&out, max_chars));
+    }
+    out
+}
+
+fn extract_relevant_snippets(raw: &str, query_terms: &[String], max_chars: usize) -> Vec<String> {
+    let mut positions = collect_term_positions(raw, query_terms);
+    if positions.is_empty() {
+        return Vec::new();
+    }
+    positions.sort_unstable();
+    positions.dedup();
+
+    let total = count_chars(raw);
+    let window = LONG_PAGE_SNIPPET_CHARS.min(max_chars.max(1));
+    let half_window = window / 2;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for position in positions {
+        if ranges
+            .iter()
+            .any(|(start, end)| position >= *start && position <= *end)
+        {
+            continue;
+        }
+        let start = position.saturating_sub(half_window);
+        let end = (position + half_window).min(total);
+        ranges.push((start, end));
+        if ranges.len() >= LONG_PAGE_MAX_SNIPPETS {
+            break;
+        }
+    }
+
+    ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let mut snippet = slice_chars(raw, start, end).trim().to_string();
+            if start > 0 {
+                snippet = format!("[...]\n{snippet}");
+            }
+            if end < total {
+                snippet.push_str("\n[...]");
+            }
+            snippet
+        })
+        .collect()
+}
+
+fn collect_term_positions(raw: &str, query_terms: &[String]) -> Vec<usize> {
+    let lower = raw.to_lowercase();
+    let mut positions = Vec::new();
+    for term in query_terms {
+        let needle = term.trim().to_lowercase();
+        if needle.chars().count() <= 1 {
+            continue;
+        }
+        for (byte_idx, _) in lower.match_indices(&needle).take(8) {
+            positions.push(byte_to_char_idx(&lower, byte_idx));
+        }
+    }
+    positions
+}
+
+fn byte_to_char_idx(input: &str, byte_idx: usize) -> usize {
+    input[..byte_idx].chars().count()
+}
+
+fn slice_chars(input: &str, start: usize, end: usize) -> String {
+    let start_byte = char_to_byte_idx(input, start);
+    let end_byte = char_to_byte_idx(input, end);
+    input[start_byte..end_byte].to_string()
+}
+
+fn char_to_byte_idx(input: &str, char_idx: usize) -> usize {
+    input
+        .char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(input.len())
+}
+
 fn try_add_page(
     relevant_pages: &mut Vec<AaronChatPage>,
     used_chars: &mut usize,
     project_path: &str,
     budget: &AaronContextBudget,
+    query_terms: &[String],
     title: &str,
     rel_path: &str,
 ) {
@@ -499,15 +871,7 @@ fn try_add_page(
     let Ok(raw) = fs::read_to_string(full_path) else {
         return;
     };
-    let raw_chars = count_chars(&raw);
-    let content = if raw_chars > budget.max_page_size {
-        format!(
-            "{}\n\n[...truncated...]",
-            truncate_chars(&raw, budget.max_page_size)
-        )
-    } else {
-        raw
-    };
+    let content = build_page_context(&raw, query_terms, budget.max_page_size);
     let content_chars = count_chars(&content);
     if *used_chars + content_chars > budget.page_budget {
         return;
@@ -1363,6 +1727,143 @@ mod tests {
         let raw = "## A\nfoo\n## B\ntransformer systems\n## C\nbar";
         let trimmed = trim_index_for_query(raw, "transformer", 28);
         assert!(trimmed.contains("## B"));
+    }
+
+    #[test]
+    fn chat_retrieval_queries_keep_original_and_add_distilled_query() {
+        let queries = build_chat_retrieval_queries(
+            "患者难治性高血压，右侧肾上腺占位，尿VMA正常，低钾，皮质醇抑制不完全。",
+        );
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].contains("患者难治性高血压"));
+        assert!(queries[1].contains("VMA"));
+        assert!(queries[1].contains("肾上腺占位"));
+    }
+
+    #[test]
+    fn parse_aaron_chat_mode_defaults_to_wiki() {
+        assert_eq!(
+            parse_aaron_chat_mode(None).unwrap(),
+            AARON_CHAT_MODE_WIKI.to_string()
+        );
+        assert_eq!(
+            parse_aaron_chat_mode(Some("")).unwrap(),
+            AARON_CHAT_MODE_WIKI.to_string()
+        );
+    }
+
+    #[test]
+    fn parse_aaron_chat_mode_accepts_reference() {
+        assert_eq!(
+            parse_aaron_chat_mode(Some("reference")).unwrap(),
+            AARON_CHAT_MODE_REFERENCE.to_string()
+        );
+        assert_eq!(
+            parse_aaron_chat_mode(Some(" Reference ")).unwrap(),
+            AARON_CHAT_MODE_REFERENCE.to_string()
+        );
+    }
+
+    #[test]
+    fn reference_mode_prompt_makes_wiki_secondary() {
+        let prompt = build_chat_system_prompt(
+            AARON_CHAT_MODE_REFERENCE,
+            "## Wiki Pages\n\n### [1] Demo",
+            "Chinese",
+        );
+        assert!(prompt.contains("primary source of truth"));
+        assert!(prompt.contains("reference material"));
+        assert!(prompt.contains("Do NOT force the answer to mirror the wiki"));
+    }
+
+    #[test]
+    fn wiki_mode_prompt_keeps_wiki_primary() {
+        let prompt = build_chat_system_prompt(
+            AARON_CHAT_MODE_WIKI,
+            "## Wiki Pages\n\n### [1] Demo",
+            "Chinese",
+        );
+        assert!(prompt.contains("wiki assistant"));
+        assert!(prompt.contains("Prefer the numbered wiki pages as grounded evidence"));
+    }
+
+    #[test]
+    fn chat_search_prioritization_drops_meta_pages_when_specific_pages_exist() {
+        fn result(path: &str, title: &str) -> commands::search::ProjectSearchResult {
+            commands::search::ProjectSearchResult {
+                path: path.to_string(),
+                title: title.to_string(),
+                snippet: String::new(),
+                title_match: true,
+                score: 1.0,
+                vector_score: None,
+                images: Vec::new(),
+                content: None,
+            }
+        }
+
+        let out = prioritize_chat_search_results(vec![
+            result("wiki/index.md", "Wiki Index"),
+            result("wiki/entities/膀胱嗜铬细胞瘤.md", "膀胱嗜铬细胞瘤"),
+            result("wiki/concepts/难治性高血压.md", "难治性高血压"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].path, "wiki/entities/膀胱嗜铬细胞瘤.md");
+        assert!(out.iter().all(|item| item.path != "wiki/index.md"));
+    }
+
+    #[test]
+    fn merge_chat_search_results_deduplicates_by_path_preserving_first_hit() {
+        fn result(
+            path: &str,
+            title: &str,
+            score: f64,
+            title_match: bool,
+        ) -> commands::search::ProjectSearchResult {
+            commands::search::ProjectSearchResult {
+                path: path.to_string(),
+                title: title.to_string(),
+                snippet: String::new(),
+                title_match,
+                score,
+                vector_score: None,
+                images: Vec::new(),
+                content: None,
+            }
+        }
+
+        let merged = merge_chat_search_results(
+            vec![
+                vec![
+                    result("wiki/concepts/a.md", "A", 10.0, true),
+                    result("wiki/concepts/b.md", "B", 9.0, false),
+                ],
+                vec![
+                    result("wiki/concepts/b.md", "B", 8.0, true),
+                    result("wiki/concepts/c.md", "C", 7.0, false),
+                ],
+            ],
+            10,
+        );
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].path, "wiki/concepts/a.md");
+        assert_eq!(merged[1].path, "wiki/concepts/b.md");
+        assert_eq!(merged[2].path, "wiki/concepts/c.md");
+        assert!(!merged[1].title_match);
+    }
+
+    #[test]
+    fn long_page_context_extracts_relevant_snippet() {
+        let raw = format!(
+            "{}\n嗜铬细胞瘤可分泌儿茶酚胺导致阵发性或持续性高血压。\n{}",
+            "无关内容。".repeat(2_000),
+            "后续无关内容。".repeat(2_000)
+        );
+        let context = build_page_context(&raw, &[String::from("嗜铬细胞瘤")], 2_000);
+        assert!(context.contains("Relevant excerpts"));
+        assert!(context.contains("嗜铬细胞瘤"));
+        assert!(!context.starts_with("无关内容。无关内容。无关内容。"));
     }
 
     #[test]

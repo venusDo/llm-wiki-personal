@@ -33,11 +33,39 @@ pub fn current_project_path() -> String {
         .unwrap_or_default()
 }
 
+pub fn set_current_project_path(path: impl Into<String>) -> Result<(), String> {
+    let path = path.into();
+    CURRENT_PROJECT
+        .lock()
+        .map(|mut guard| {
+            *guard = path;
+        })
+        .map_err(|e| format!("Failed to lock current project: {e}"))
+}
+
 pub fn all_projects() -> Vec<(String, String)> {
     ALL_PROJECTS
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default()
+}
+
+pub fn remember_project(name: impl Into<String>, path: impl Into<String>) -> Result<(), String> {
+    let name = name.into();
+    let path = path.into();
+    ALL_PROJECTS
+        .lock()
+        .map(|mut guard| {
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|(_, existing_path)| *existing_path == path)
+            {
+                *existing = (name, path);
+            } else {
+                guard.push((name, path));
+            }
+        })
+        .map_err(|e| format!("Failed to lock project list: {e}"))
 }
 
 pub fn start_clip_server() {

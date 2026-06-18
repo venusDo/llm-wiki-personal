@@ -85,6 +85,7 @@ describe("searchWiki backend wrapper", () => {
     const tokens = tokenizeQuery("默会知识")
     expect(tokens).toContain("默会")
     expect(tokens).toContain("知识")
-    expect(tokens).toContain("默")
+    expect(tokens).toContain("默会知识")
+    expect(tokens).not.toContain("默")
   })
 })

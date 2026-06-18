@@ -47,9 +47,6 @@ export function tokenizeQuery(query: string): string[] {
     if (hasCJK && token.length > 2) {
       const chars = [...token]
       for (let i = 0; i < chars.length - 1; i++) tokens.push(chars[i] + chars[i + 1])
-      for (const ch of chars) {
-        if (!STOP_WORDS.has(ch)) tokens.push(ch)
-      }
       tokens.push(token)
     } else {
       tokens.push(token)

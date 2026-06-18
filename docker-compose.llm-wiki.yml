@@ -1,0 +1,23 @@
+services:
+  llm-wiki:
+    build:
+      context: .
+      dockerfile: docker/llm-wiki/Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-http://mirrors.aliyun.com/debian}
+        DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-http://mirrors.aliyun.com/debian-security}
+    image: llm-wiki:0.4.23
+    container_name: llm-wiki
+    restart: unless-stopped
+    ports:
+      - "${LLM_WIKI_HOST_PORT:-19828}:29828"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      LLM_WIKI_FORWARD_PORT: 29828
+      LLM_WIKI_INTERNAL_API_PORT: 19828
+      DISPLAY: :99
+      PDFIUM_DYNAMIC_LIB_PATH: /opt/llm-wiki/libpdfium.so
+    volumes:
+      - ${LLM_WIKI_APPDATA:-/srv/llm-wiki/appdata}:/root/.local/share/com.llmwiki.app
+      - ${LLM_WIKI_PROJECTS:-/srv/llm-wiki/projects}:/data/projects

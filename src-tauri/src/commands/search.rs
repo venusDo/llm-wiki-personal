@@ -502,12 +502,6 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
             for pair in chars.windows(2) {
                 out.push(pair.iter().collect());
             }
-            for ch in &chars {
-                let s = ch.to_string();
-                if !is_stop_word(&s) {
-                    out.push(s);
-                }
-            }
             out.push(token);
         } else {
             out.push(token);
@@ -1051,11 +1045,12 @@ mod tests {
     }
 
     #[test]
-    fn tokenizes_cjk_bigrams_and_chars() {
+    fn tokenizes_cjk_bigrams_without_noisy_single_chars() {
         let tokens = tokenize_query("默会知识");
         assert!(tokens.contains(&"默会".to_string()));
         assert!(tokens.contains(&"知识".to_string()));
-        assert!(tokens.contains(&"默".to_string()));
+        assert!(tokens.contains(&"默会知识".to_string()));
+        assert!(!tokens.contains(&"默".to_string()));
     }
 
     #[test]
